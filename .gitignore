@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+credentials/*
+!credentials/.gitkeep
+*.pem
+*.key
+*.pfx
+
+# Playwright
+/test-results/
+/playwright-report/
+/playwright/.cache/
+**/.playwright-mcp/
+
+# Artefatos dos scripts exploratorios (screenshots/HTML brutos usados so
+# durante o desenvolvimento para mapear o DOM real do Portal - podem conter
+# dados pessoais reais de consultas de teste)
+scripts/_exploration/
+
+# Evidence & data generated at runtime (screenshots, JSONs e logs de
+# consultas reais ao Portal - contem dados pessoais, nunca devem ser
+# versionados)
+evidence/*
+!evidence/.gitkeep
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+*.log
+
+# Test / coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Editors / OS
+.vscode/*
+!.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Docker
+*.override.yml

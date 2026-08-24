@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    image: desafio-robo-transparencia:latest
+    ports:
+      - "8000:8000"
+    environment:
+      - BROWSER_HEADLESS=true
+      - MAX_CONCURRENT_QUERIES=3
+      - LOG_LEVEL=INFO
+    env_file:
+      - .env
+    volumes:
+      - ./evidence:/app/evidence
+      - ./logs:/app/logs
+    restart: unless-stopped
