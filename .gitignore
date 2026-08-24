@@ -56,5 +56,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
+# Estado local de ferramentas de IA (nao faz parte do projeto)
+.claude/
+
 # Docker
 *.override.yml

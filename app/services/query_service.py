@@ -15,11 +15,19 @@ from uuid import uuid4
 from app.browser.manager import BrowserManager
 from app.config.settings import Settings
 from app.exceptions import InvalidInputError, NavigationError, RoboError
-from app.models.domain import ErrorInfo, QueryInfo, QueryResult, QueryStatus, SearchType
+from app.models.domain import (
+    ErrorInfo,
+    PersonOverview,
+    QueryInfo,
+    QueryResult,
+    QueryStatus,
+    SearchType,
+)
 from app.schemas.query import QueryRequest
-from app.scraper.portal import PortalScraper
+from app.scraper.portal import PortalScraper, SearchOutcome
 from app.utils.evidence import capture_evidence
 from app.utils.logging import get_execution_logger, mask_sensitive
+from app.utils.matching import result_matches_query
 from app.utils.retry import with_retry
 from app.utils.validators import validate_cpf, validate_name, validate_nis
 
@@ -78,59 +86,127 @@ async def run_query(
 
     t0 = time.monotonic()
     try:
-        async with browser_manager.new_page() as page:
-            scraper = PortalScraper(page, settings, logger)
+        async with browser_manager.query_slot():
+            # `context`/`page`/`scraper` da tentativa CORRENTE. Cada nova
+            # tentativa de retry descarta a tentativa anterior por completo
+            # (context.close()) e abre um BrowserContext 100% novo - cookies,
+            # cache e local storage zerados. Bug real encontrado em producao:
+            # reaproveitar o mesmo contexto entre tentativas fazia o Portal
+            # devolver repetidamente a MESMA resposta generica/quebrada
+            # (sob carga), porque algum estado do lado do cliente (cookie de
+            # sessao, cache) persistia entre as tentativas.
+            context = None
+            page = None
+            scraper: PortalScraper | None = None
 
-            await with_retry(
-                scraper.navigate_to_search, settings=settings, exceptions=(NavigationError,)
-            )
+            async def _fresh_attempt() -> tuple[SearchOutcome, PersonOverview | None]:
+                """Abre um contexto NOVO e faz: navega, busca, abre o 1o resultado e
+                confirma que ele corresponde ao termo buscado.
 
-            outcome = await with_retry(
-                lambda: scraper.search(
+                Tres bugs reais encontrados em producao, todos sob carga (ex.:
+                consultas concorrentes ou volume alto de requisicoes):
+
+                1. O Portal pode devolver total_results > 0 e uma lista de
+                   resultados aparentemente valida sem nunca ter aplicado o
+                   filtro de busca de fato - sem WAF challenge, sem timeout,
+                   sem qualquer sinal de erro (ex.: sempre a mesma pessoa
+                   generica, tipo "A AI PIRAHA", para buscas diferentes).
+                2. O Portal pode devolver total_results > 0 sem renderizar
+                   NENHUM link de resultado - nem confirma "0 resultados" nem
+                   entrega algo utilizavel; e um estado de renderizacao
+                   quebrada, nao uma resposta valida.
+                3. O Portal pode fechar a conexao com uma resposta truncada/
+                   incompleta (pagina "quebrada", sem formulario utilizavel).
+
+                Nenhum desses tres casos vira `not_found` (o Portal NUNCA
+                confirmou "0 resultados" de forma inequivoca - isso so
+                acontece quando `#countResultados` e literalmente "0") nem
+                `success` (o conteudo nao corresponde ao que foi pesquisado
+                ou nao pode nem ser lido). Todos viram `NavigationError`
+                (retentavel), com um contexto 100% novo na proxima tentativa.
+                """
+                nonlocal context, page, scraper
+                if context is not None:
+                    await browser_manager.close_page(context, page)
+                context, page = await browser_manager.open_fresh_page()
+                scraper = PortalScraper(page, settings, logger)
+
+                await scraper.navigate_to_search()
+                outcome = await scraper.search(
                     validated_value, social_program_filter=request.beneficiario_programa_social
-                ),
-                settings=settings,
-                exceptions=(NavigationError,),
-            )
+                )
 
-            if outcome.total_results == 0:
-                logger.info("Nenhum resultado encontrado para a consulta.")
-                if search_type in (SearchType.CPF, SearchType.NIS):
-                    message = _CPF_NIS_NOT_FOUND_MESSAGE
-                else:
-                    termo = outcome.echoed_term or raw_value
-                    message = f"Foram encontrados 0 resultados para o termo {termo}"
+                count_text = outcome.raw_count_text.strip()
+                if count_text == "0":
+                    # Unico sinal inequivoco de "0 resultados" reais: o
+                    # proprio Portal confirmou explicitamente o texto "0".
+                    return outcome, None
+
+                if not outcome.result_hrefs:
+                    raise NavigationError(
+                        f"Portal reportou total_results={outcome.total_results} "
+                        f"(texto bruto={count_text!r}), porem nenhum link de registro "
+                        "foi renderizado - estado ambiguo, nao e uma confirmacao de "
+                        "'0 resultados' nem um resultado utilizavel."
+                    )
+
+                await scraper.open_result(outcome.result_hrefs[0])
+                overview = await scraper.extract_overview()
+                if not result_matches_query(search_type, validated_value, overview):
+                    logged_value = (
+                        mask_sensitive(validated_value)
+                        if search_type in (SearchType.CPF, SearchType.NIS)
+                        else validated_value
+                    )
+                    raise NavigationError(
+                        f"Registro aberto nao corresponde ao termo pesquisado "
+                        f"(possivel resposta generica do Portal sob carga): "
+                        f"tipo={search_type.value} buscado={logged_value!r} "
+                        f"nome_obtido={overview.nome!r} "
+                        f"identificadores_obtidos={overview.identificadores!r}"
+                    )
+                return outcome, overview
+
+            try:
+                outcome, person_overview = await with_retry(
+                    _fresh_attempt, settings=settings, exceptions=(NavigationError,)
+                )
+
+                if person_overview is None:
+                    logger.info("Portal confirmou 0 resultados para a consulta.")
+                    if search_type in (SearchType.CPF, SearchType.NIS):
+                        message = _CPF_NIS_NOT_FOUND_MESSAGE
+                    else:
+                        termo = outcome.echoed_term or raw_value
+                        message = f"Foram encontrados 0 resultados para o termo {termo}"
+                    return _finalize(
+                        query_info,
+                        status=QueryStatus.NOT_FOUND,
+                        error=ErrorInfo(code="PersonNotFoundError", message=message),
+                    )
+
+                assert scraper is not None and page is not None
+                benefits = await scraper.collect_benefits()
+                evidence = await capture_evidence(
+                    page, evidence_dir=settings.resolved_evidence_dir(), execution_id=execution_id
+                )
+
+                logger.info(
+                    "Consulta concluida com sucesso: pessoa=%s beneficios=%s duracao_ms=%d",
+                    person_overview.nome,
+                    len(benefits),
+                    int((time.monotonic() - t0) * 1000),
+                )
                 return _finalize(
                     query_info,
-                    status=QueryStatus.NOT_FOUND,
-                    error=ErrorInfo(code="PersonNotFoundError", message=message),
+                    status=QueryStatus.SUCCESS,
+                    person=person_overview,
+                    benefits=benefits,
+                    evidence=evidence,
                 )
-
-            if not outcome.result_hrefs:
-                raise NavigationError(
-                    "Portal reportou resultados > 0, porem nenhum link de registro foi localizado."
-                )
-
-            await scraper.open_result(outcome.result_hrefs[0])
-            person_overview = await scraper.extract_overview()
-            benefits = await scraper.collect_benefits()
-            evidence = await capture_evidence(
-                page, evidence_dir=settings.resolved_evidence_dir(), execution_id=execution_id
-            )
-
-            logger.info(
-                "Consulta concluida com sucesso: pessoa=%s beneficios=%s duracao_ms=%d",
-                person_overview.nome,
-                len(benefits),
-                int((time.monotonic() - t0) * 1000),
-            )
-            return _finalize(
-                query_info,
-                status=QueryStatus.SUCCESS,
-                person=person_overview,
-                benefits=benefits,
-                evidence=evidence,
-            )
+            finally:
+                if context is not None and page is not None:
+                    await browser_manager.close_page(context, page)
     except RoboError as exc:
         logger.error("Falha de dominio durante a consulta: %s", exc, exc_info=True)
         return _finalize(

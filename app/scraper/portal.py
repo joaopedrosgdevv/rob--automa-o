@@ -41,6 +41,11 @@ class SearchOutcome:
     total_results: int
     echoed_term: str
     result_hrefs: list[str] = field(default_factory=list)
+    raw_count_text: str = ""
+    """Texto EXATO de `#countResultados` (ex.: "0", "10.000") - usado para
+    distinguir com seguranca uma confirmacao inequivoca de "0 resultados"
+    (texto literalmente "0") de qualquer outro estado, sem depender da
+    conversao numerica (que trata "" e "0" da mesma forma)."""
 
 
 class PortalScraper:
@@ -76,6 +81,22 @@ class PortalScraper:
             # (query_service.py), senao o retry configurado nunca dispara.
             raise NavigationError(f"Falha ao acessar o Portal em {url}: {exc}") from exc
         await self._assert_not_waf_challenge(stage="navegacao-busca")
+
+        # Observado na pratica: sob rate-limiting/carga, o Portal por vezes
+        # fecha a conexao com uma resposta truncada no meio do <head> (sem
+        # <body> nenhum) - o Chromium ainda considera isso "carregado"
+        # (domcontentloaded dispara normalmente), entao so percebemos o
+        # problema tentando localizar o campo de busca. Detectar isso aqui,
+        # de forma explicita, da um erro claro e retentavel em vez de um
+        # timeout confuso mais tarde no preenchimento do formulario.
+        try:
+            await self._page.locator(_SEARCH_INPUT).wait_for(state="visible", timeout=15000)
+        except Exception as exc:  # noqa: BLE001
+            raise NavigationError(
+                f"Campo de busca ({_SEARCH_INPUT}) nao ficou disponivel apos navegar para "
+                f"{url} - possivel resposta incompleta/truncada do Portal sob rate-limiting."
+            ) from exc
+
         await self._dismiss_cookie_banner()
 
     async def _dismiss_cookie_banner(self, *, wait_ms: int = 2500) -> None:
@@ -178,19 +199,31 @@ class PortalScraper:
         self._logger.info(
             "Preenchendo busca (filtro social=%s)", social_program_filter
         )
-        search_box = self._page.locator(_SEARCH_INPUT)
-        await search_box.fill(search_value)
+        try:
+            search_box = self._page.locator(_SEARCH_INPUT)
+            await search_box.fill(search_value)
 
-        if social_program_filter:
-            await self._ensure_refine_section_expanded()
-            checkbox = self._page.locator(_SOCIAL_FILTER_CHECKBOX)
-            # O modal de cookies pode renderizar so agora (assincrono) e cobrir
-            # os checkboxes recem-expandidos; garantimos que ja foi fechado.
-            await self._dismiss_cookie_banner()
-            await self._check_social_filter_checkbox(checkbox)
-            await self._page.locator(_REFINED_SUBMIT_BUTTON).click()
-        else:
-            await self._page.get_by_role("button", name=_SEARCH_SUBMIT_ROLE_NAME).click()
+            if social_program_filter:
+                await self._ensure_refine_section_expanded()
+                checkbox = self._page.locator(_SOCIAL_FILTER_CHECKBOX)
+                # O modal de cookies pode renderizar so agora (assincrono) e cobrir
+                # os checkboxes recem-expandidos; garantimos que ja foi fechado.
+                await self._dismiss_cookie_banner()
+                await self._check_social_filter_checkbox(checkbox)
+                await self._page.locator(_REFINED_SUBMIT_BUTTON).click()
+            else:
+                await self._page.get_by_role("button", name=_SEARCH_SUBMIT_ROLE_NAME).click()
+        except NavigationError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Qualquer falha aqui (campo nao encontrado, botao nao clicavel)
+            # precisa virar NavigationError - senao a excecao crua do
+            # Playwright escapa do wrapper de retry em query_service.py, que
+            # so reconhece NavigationError como falha transitoria retentavel.
+            await self._assert_not_waf_challenge(stage="preenchimento-busca")
+            raise NavigationError(
+                f"Falha ao preencher/submeter a busca por {search_value!r}: {exc}"
+            ) from exc
 
         try:
             await expect(self._page.locator(_COUNT_RESULTADOS)).not_to_have_text(
@@ -204,8 +237,8 @@ class PortalScraper:
 
         await self._assert_not_waf_challenge(stage="busca-resultados")
 
-        count_text = (await self._page.locator(_COUNT_RESULTADOS).text_content() or "").strip()
-        total_results = int(re.sub(r"\D", "", count_text) or "0")
+        raw_count_text = (await self._page.locator(_COUNT_RESULTADOS).text_content() or "").strip()
+        total_results = int(re.sub(r"\D", "", raw_count_text) or "0")
 
         echoed_term = ""
         info_termo = self._page.locator(_INFO_TERMO_STRONG)
@@ -218,13 +251,17 @@ class PortalScraper:
         # sujeito a uma corrida em que um elemento some entre a leitura da
         # contagem e o acesso a esse indice.
         hrefs = await self._collect_result_hrefs()
-        if total_results > 0 and not hrefs:
+        if raw_count_text != "0" and not hrefs:
             # Observado na pratica: a contagem as vezes atualiza um instante
             # antes da lista de links terminar de renderizar. Da uma segunda
-            # chance breve antes de tratar como inconsistencia real.
+            # chance breve (LOCAL, mesma pagina) antes de devolver o estado
+            # como esta - a decisao de tratar isso como inconsistencia real
+            # (e possivelmente refazer a busca com um contexto novo) fica a
+            # cargo de quem chamou `search()`, nao deste metodo: aqui so
+            # reportamos fielmente o que foi observado no DOM.
             self._logger.warning(
-                "total_results=%s mas nenhum link encontrado ainda; aguardando renderizacao.",
-                total_results,
+                "raw_count_text=%r mas nenhum link encontrado ainda; aguardando renderizacao.",
+                raw_count_text,
             )
             try:
                 await self._page.locator(_RESULT_LINKS).first.wait_for(
@@ -236,15 +273,18 @@ class PortalScraper:
                     exc_info=True,
                 )
             hrefs = await self._collect_result_hrefs()
-            if not hrefs:
-                raise NavigationError(
-                    f"Portal reportou total_results={total_results} para "
-                    f"{search_value!r}, porem nenhum link de registro foi renderizado."
-                )
 
-        self._logger.info("Busca concluida: total_results=%s links=%s", total_results, len(hrefs))
+        self._logger.info(
+            "Busca concluida: raw_count_text=%r total_results=%s links=%s",
+            raw_count_text,
+            total_results,
+            len(hrefs),
+        )
         return SearchOutcome(
-            total_results=total_results, echoed_term=echoed_term, result_hrefs=hrefs
+            total_results=total_results,
+            echoed_term=echoed_term,
+            result_hrefs=hrefs,
+            raw_count_text=raw_count_text,
         )
 
     async def _collect_result_hrefs(self) -> list[str]:
@@ -274,7 +314,18 @@ class PortalScraper:
             raise NavigationError(f"Falha ao navegar para o registro {url}: {exc}") from exc
         await self._assert_not_waf_challenge(stage="abertura-registro")
         await self._dismiss_cookie_banner()
-        await self._page.locator("section.dados-tabelados").wait_for(state="visible")
+        try:
+            await self._page.locator("section.dados-tabelados").wait_for(
+                state="visible", timeout=self._settings.browser_action_timeout_ms
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Mesmo caso de resposta truncada/incompleta descrito em
+            # navigate_to_search: precisa virar NavigationError para o retry
+            # em query_service.py reconhecer e tentar de novo.
+            raise NavigationError(
+                f"Painel da pessoa nao carregou apos abrir {url} - "
+                "possivel resposta incompleta/truncada do Portal sob rate-limiting."
+            ) from exc
 
     async def extract_overview(self) -> PersonOverview:
         overview = PersonOverview()

@@ -1,8 +1,20 @@
-"""Politica de retry para falhas transitorias de navegacao (timeout, rede instavel).
+"""Politica de retry para falhas transitorias de navegacao (timeout, rede instavel,
+respostas inconsistentes/genericas do Portal sob carga).
 
-Erros logicos (pessoa nao encontrada, entrada invalida) NUNCA devem passar por
-aqui - retry so faz sentido para falhas de infraestrutura/rede, nunca para
-transformar "0 resultados" em um loop.
+Erros logicos (pessoa nao encontrada COM confirmacao inequivoca do Portal,
+entrada invalida) NUNCA devem passar por aqui - retry so faz sentido para
+falhas de infraestrutura/rede/inconsistencia observada, nunca para
+transformar uma resposta ja confirmada em outra coisa.
+
+Usa backoff EXPONENCIAL (nao fixo): a inconsistencia observada em producao
+(o Portal ocasionalmente devolve uma listagem generica/desatualizada, mesmo
+com um BrowserContext 100% novo a cada tentativa - ver `query_service.py`)
+se comporta como uma condicao de infraestrutura do lado do servidor
+(provavel cluster com nos/cache divergentes), nao como um problema de estado
+do cliente. Nesse cenario, esperar um pouco mais a cada nova tentativa da
+uma chance real de a proxima requisicao ser atendida por um no/cache
+diferente, em vez de bater sempre no mesmo estado degradado com um
+intervalo curto e fixo.
 """
 
 from __future__ import annotations
@@ -17,7 +29,7 @@ from tenacity import (
     before_sleep_log,
     retry_if_exception_type,
     stop_after_attempt,
-    wait_fixed,
+    wait_exponential,
 )
 
 from app.config.settings import Settings
@@ -35,10 +47,13 @@ async def with_retry(
     settings: Settings,
     exceptions: tuple[type[BaseException], ...] = TRANSIENT_EXCEPTIONS,
 ) -> T:
-    """Executa `func` com retry limitado, aplicado somente a falhas transitorias."""
+    """Executa `func` com retry limitado e backoff exponencial, aplicado somente
+    a falhas transitorias (nunca a decisoes logicas ja confirmadas)."""
     retrying = AsyncRetrying(
         stop=stop_after_attempt(settings.retry_max_attempts),
-        wait=wait_fixed(settings.retry_backoff_seconds),
+        wait=wait_exponential(
+            multiplier=settings.retry_backoff_seconds, min=settings.retry_backoff_seconds, max=15
+        ),
         retry=retry_if_exception_type(exceptions),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,

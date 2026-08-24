@@ -82,33 +82,47 @@ class BrowserManager:
             self._playwright = None
 
     @asynccontextmanager
-    async def new_page(self) -> AsyncIterator[Page]:
-        """Abre um BrowserContext + Page isolados para uma unica consulta.
+    async def query_slot(self) -> AsyncIterator[None]:
+        """Reserva uma vaga de concorrencia (semaforo) para a duracao INTEIRA de uma
+        consulta - inclusive atraves de multiplas tentativas de retry.
 
-        Respeita o limite global de concorrencia (semaforo) e garante o
-        fechamento do contexto mesmo se a consulta falhar.
+        Abrir/fechar varios `BrowserContext`s (um por tentativa) sequencialmente
+        dentro de uma unica vaga nao aumenta a carga concorrente real no
+        browser, entao o semaforo e adquirido uma unica vez aqui, e
+        `open_fresh_page()`/`close_page()` sao usados livremente por dentro.
         """
         if self._browser is None:
             await self.start()
-        assert self._browser is not None
-
         async with self._semaphore:
-            context: BrowserContext = await self._browser.new_context(
-                viewport=_DEFAULT_VIEWPORT,
-                user_agent=_DEFAULT_USER_AGENT,
-                locale="pt-BR",
-                timezone_id="America/Sao_Paulo",
-            )
-            context.set_default_navigation_timeout(self._settings.browser_navigation_timeout_ms)
-            context.set_default_timeout(self._settings.browser_action_timeout_ms)
-            try:
-                page = await context.new_page()
-                try:
-                    yield page
-                finally:
-                    await page.close()
-            finally:
-                await context.close()
+            yield
+
+    async def open_fresh_page(self) -> tuple[BrowserContext, Page]:
+        """Abre um BrowserContext + Page NOVOS, sem nenhum estado de tentativas anteriores.
+
+        Cada chamada cria um contexto com cookies/cache/local storage
+        completamente zerados - importante para retries: reaproveitar o
+        mesmo contexto entre tentativas corre o risco de carregar sempre a
+        mesma resposta "presa" (cookie de sessao, cache do Portal etc.).
+        Deve ser chamado dentro de `query_slot()`.
+        """
+        assert self._browser is not None, "chame start()/query_slot() antes de open_fresh_page()"
+        context = await self._browser.new_context(
+            viewport=_DEFAULT_VIEWPORT,
+            user_agent=_DEFAULT_USER_AGENT,
+            locale="pt-BR",
+            timezone_id="America/Sao_Paulo",
+        )
+        context.set_default_navigation_timeout(self._settings.browser_navigation_timeout_ms)
+        context.set_default_timeout(self._settings.browser_action_timeout_ms)
+        page = await context.new_page()
+        return context, page
+
+    async def close_page(self, context: BrowserContext, page: Page) -> None:
+        """Fecha a Page e o BrowserContext de uma tentativa (sucesso ou nao)."""
+        try:
+            await page.close()
+        finally:
+            await context.close()
 
 
 _manager: BrowserManager | None = None

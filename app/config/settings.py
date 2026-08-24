@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     max_concurrent_queries: int = 3
 
     # Retries
-    retry_max_attempts: int = 3
+    retry_max_attempts: int = 7
     retry_backoff_seconds: float = 2.0
 
     # Evidencias e logs
